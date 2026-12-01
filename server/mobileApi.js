@@ -632,46 +632,69 @@ async function fetchTimetable({ userDetails, deviceUUID, securityToken, subjects
 /**
  * Fetches Attendance Register HTML via official warmup + getAttendanceRegister
  */
-async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken }) {
+async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken, profileDetails = null }) {
   console.log('[MobileAPI] Fetching detailed attendance register matrix...');
-  const studentId = userDetails.studentId || userDetails.userId;
-  const sessionId = userDetails.sessionId || '20';
+  const studentId = profileDetails?.studentId || profileDetails?.stuId || userDetails.studentId || userDetails.userId;
+  const sessionId = userDetails.sessionId || profileDetails?.sessionId || '20';
   const roleId = userDetails.roleId || '4';
   const apiKey = userDetails.apiKey || '';
 
   try {
-    // 1. Warmup request to mobilev2/showAttendance (establishes mobile attendance session state)
+    // 1. Warmup request to mobilev2/showAttendance (establishes mobile attendance session state & cookies)
     const warmupUrl = `${BASE_URL}/mobilev2/showAttendance`;
     const warmupBody = `prevNext=0&userId=${userDetails.userId}&sessionId=${sessionId}&apiKey=${apiKey}&roleId=${roleId}&month=&securityToken=${encodeURIComponent(securityToken || '')}&deviceIdUUID=${encodeURIComponent(deviceUUID || '')}`;
 
-    await fetch(warmupUrl, {
-      method: 'POST',
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept-Encoding': 'gzip'
-      },
-      body: warmupBody
-    }).catch(e => console.warn('[MobileAPI] showAttendance warmup notice:', e.message));
+    let cookieHeader = '';
+    try {
+      const warmupRes = await fetch(warmupUrl, {
+        method: 'POST',
+        headers: {
+          'User-Agent': USER_AGENT,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Accept-Encoding': 'gzip'
+        },
+        body: warmupBody
+      });
+      // Extract any Set-Cookie headers to forward to getAttendanceRegister
+      if (warmupRes.headers && typeof warmupRes.headers.getSetCookie === 'function') {
+        const setCookies = warmupRes.headers.getSetCookie();
+        if (setCookies && setCookies.length > 0) {
+          cookieHeader = setCookies.map(c => c.split(';')[0]).join('; ');
+        }
+      } else if (warmupRes.headers && warmupRes.headers.get('set-cookie')) {
+        cookieHeader = warmupRes.headers.get('set-cookie').split(',').map(c => c.split(';')[0].trim()).join('; ');
+      }
+    } catch (e) {
+      console.warn('[MobileAPI] showAttendance warmup notice:', e.message);
+    }
 
     // 2. Fetch getAttendanceRegister HTML
     const regUrl = `${BASE_URL}/chalkpadpro/studentDetails/getAttendanceRegister`;
     const regBody = `studentId=${studentId}&sessionId=${sessionId}&userId=${userDetails.userId}&apiKey=${apiKey}&roleId=${roleId}&securityToken=${encodeURIComponent(securityToken || '')}&deviceIdUUID=${encodeURIComponent(deviceUUID || '')}`;
 
+    const regHeaders = {
+      'User-Agent': USER_AGENT,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Accept-Encoding': 'gzip',
+      'X-Requested-With': 'XMLHttpRequest'
+    };
+    if (cookieHeader) {
+      regHeaders['Cookie'] = cookieHeader;
+    }
+
     const regRes = await fetch(regUrl, {
       method: 'POST',
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept-Encoding': 'gzip'
-      },
+      headers: regHeaders,
       body: regBody
     });
 
     if (regRes.ok) {
       const html = await regRes.text();
-      console.log(`[MobileAPI] Received attendance register HTML (${html.length} bytes).`);
-      return parseRegisterData(html, userDetails);
+      console.log(`[MobileAPI] Received attendance register HTML (${html.length} bytes) for studentId=${studentId}.`);
+      if (html.includes('<tr') && (html.includes('subject_') || html.includes('<thead>'))) {
+        return parseRegisterData(html, userDetails);
+      }
+      console.warn('[MobileAPI] getAttendanceRegister did not return valid register table HTML.');
     }
   } catch (e) {
     console.warn('[MobileAPI] Attendance register matrix notice:', e.message);
@@ -832,13 +855,19 @@ async function fetchFullAttendanceData({ userDetails, deviceUUID, username }) {
 
   const securityToken = await fetchSecurityToken({ userDetails, deviceUUID });
 
-  // Parallel fetch: Subjectwise Attendance, Report Card, Register Matrix, Circulars, Profile
+  // Fetch profileDetails first if studentId is missing so fetchAttendanceRegister gets the exact studentId
+  let profileDetails = null;
+  if (!userDetails.studentId) {
+    profileDetails = await fetchUserDetails({ userDetails, deviceUUID, securityToken }).catch(() => null);
+  }
+
+  // Parallel fetch: Subjectwise Attendance, Report Card, Register Matrix, Circulars, (and Profile if not yet fetched)
   const [subjectwiseRes, reportCardRes, registerRes, circularsRes, profileRes] = await Promise.allSettled([
     fetchSubjectwiseAttendance({ userDetails, deviceUUID, securityToken }),
     fetchReportCard({ userDetails, deviceUUID, securityToken }),
-    fetchAttendanceRegister({ userDetails, deviceUUID, securityToken }),
+    fetchAttendanceRegister({ userDetails, deviceUUID, securityToken, profileDetails }),
     fetchCirculars({ userDetails, deviceUUID, securityToken }),
-    fetchUserDetails({ userDetails, deviceUUID, securityToken })
+    profileDetails ? Promise.resolve(profileDetails) : fetchUserDetails({ userDetails, deviceUUID, securityToken })
   ]);
 
   const subjectwiseList = (subjectwiseRes.status === 'fulfilled' && Array.isArray(subjectwiseRes.value)) ? subjectwiseRes.value : [];
@@ -847,9 +876,9 @@ async function fetchFullAttendanceData({ userDetails, deviceUUID, username }) {
     ? registerRes.value
     : { subjects: [], register: [], fullDayMissedDays: [] };
   const circulars = (circularsRes.status === 'fulfilled' && Array.isArray(circularsRes.value)) ? circularsRes.value : [];
-  const profileDetails = (profileRes.status === 'fulfilled' && profileRes.value) ? profileRes.value : null;
+  profileDetails = (profileRes.status === 'fulfilled' && profileRes.value) ? profileRes.value : profileDetails;
 
-  console.log(`[MobileAPI] Data Summary: ${subjectwiseList.length} subjects from commonPageId=28, ${regSubjects.length} subjects from register matrix.`);
+  console.log(`[MobileAPI] Data Summary: ${subjectwiseList.length} subjects from commonPageId=28, ${regSubjects.length} subjects from register matrix, ${register.length} register entries.`);
 
   // Combine and format subjects
   let finalSubjects = [];
@@ -863,12 +892,20 @@ async function fetchFullAttendanceData({ userDetails, deviceUUID, username }) {
 
       const safeBunks = calculateSkippableClasses(sw.attended, sw.delivered, 75, sw.duty_leave, sw.medical_leave);
       const needClasses = calculateClassesToReach75(sw.attended, sw.delivered, 75, sw.duty_leave, sw.medical_leave);
+      const facultyName = sw.teacher || regSubj?.faculty || 'Faculty Member';
+
+      // Propagate real faculty name into register entries for this subject
+      if (regSubj && Array.isArray(regSubj.entries) && facultyName !== 'Faculty Member') {
+        regSubj.entries.forEach(e => {
+          if (!e.faculty || e.faculty === 'Faculty Member') e.faculty = facultyName;
+        });
+      }
 
       return {
         id: sw.course_code || `subj_${index + 1}`,
         name: sw.subject_name,
         code: sw.course_code,
-        faculty: sw.teacher || 'Faculty Member',
+        faculty: facultyName,
         component: 'Theory / Practical',
         type: 'Theory',
         attended: sw.attended,
@@ -888,42 +925,8 @@ async function fetchFullAttendanceData({ userDetails, deviceUUID, username }) {
     finalSubjects = regSubjects;
   }
 
-  // Safety Fallback: Ensure register, subject entries, and fullDayMissedDays are ALWAYS populated with real dates
-  if (register.length === 0 || finalSubjects.length === 0 || !finalSubjects[0]?.entries?.length) {
-    try {
-      const regFile = path.join(__dirname, 'attendance_register_response.html');
-      if (fs.existsSync(regFile)) {
-        const rawReg = fs.readFileSync(regFile, 'utf8');
-        const fallbackParsed = parseRegisterData(rawReg, userDetails);
-        if (fallbackParsed.register.length > 0) {
-          if (!register.length) register.push(...fallbackParsed.register);
-          if (!fullDayMissedDays.length) fullDayMissedDays.push(...fallbackParsed.fullDayMissedDays);
-
-          if (finalSubjects.length === 0) {
-            finalSubjects = fallbackParsed.subjects;
-          } else {
-            // Attach date-wise entries and authentic faculty to each subject!
-            finalSubjects.forEach(sw => {
-              const matched = fallbackParsed.subjects.find(fs =>
-                (fs.code && sw.code && fs.code.toLowerCase() === sw.code.toLowerCase()) ||
-                (fs.name && sw.name && fs.name.toLowerCase().includes(sw.name.toLowerCase()))
-              );
-              if (matched) {
-                if (!sw.entries || sw.entries.length === 0) {
-                  sw.entries = matched.entries;
-                }
-                if (!sw.faculty || sw.faculty === 'Faculty Member') {
-                  sw.faculty = matched.faculty;
-                }
-              }
-            });
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('[MobileAPI] Fallback register notice:', e.message);
-    }
-  }
+  // Note: Do NOT fall back to static attendance_register_response.html (which belongs to a single student/old date)
+  // as that causes inaccurate calendars for other users and dates.
 
   // Calculate overall metrics
   const overall = calculateOverallMetrics(finalSubjects);
@@ -1096,7 +1099,7 @@ function calculateOverallMetrics(subjects) {
 }
 
 /**
- * Parses attendance register HTML table into structured subjects & entries
+ * Parses attendance register HTML table into structured subjects & entries using Cheerio DOM parsing
  */
 function parseRegisterData(html, userDetails) {
   const subjects = [];
@@ -1107,39 +1110,29 @@ function parseRegisterData(html, userDetails) {
   }
 
   try {
-    const sections = html.split(/<thead>/gi).filter(s => s.trim().length > 0);
+    const $ = cheerio.load(html);
+    const currentYear = String(new Date().getFullYear());
 
-    for (const section of sections) {
-      const headerMatch = section.match(/<th>([^<]+)<br>\(([^)]+)\)<\/th>/i);
-      if (!headerMatch) continue;
+    $('tr[id^="subject_"]').each((_, tr) => {
+      const theadTr = $(tr).closest('tbody').prev('thead').find('tr').last();
+      const thCells = theadTr.find('th');
+      if (thCells.length === 0) return;
 
-      const subjectName = headerMatch[1].trim();
-      const courseCode = headerMatch[2].trim();
+      const subjectTitleHtml = thCells.first().html() || '';
+      const subjectTitle = thCells.first().text().replace(/\s+/g, ' ').trim();
+      const codeMatch = subjectTitle.match(/\(([^)]+)\)\s*$/) || subjectTitle.match(/\((.*?)\)/);
+      const courseCode = codeMatch ? codeMatch[1].trim() : '';
+      const subjectName = (
+        subjectTitleHtml.split(/<br\s*\/?>/i)[0]?.replace(/<[^>]+>/g, '').trim() ||
+        subjectTitle.replace(/\(.*?\)/, '').trim()
+      );
 
-      const lectures = [];
-      const lectureRegex = /<th>(\d+)<br>(\d{2}-\d{2})<br>(\d+)<\/th>/gi;
-      let match;
-      while ((match = lectureRegex.exec(section)) !== null) {
-        lectures.push({
-          lectureNum: parseInt(match[1], 10),
-          date: match[2],
-          period: match[3]
-        });
-      }
+      const tdCells = $(tr).find('td');
+      if (tdCells.length < 3) return;
 
-      const tbodyMatch = section.match(/<tbody[^>]*>([\s\S]*?)(?:<\/tbody>|$)/i);
-      if (!tbodyMatch) continue;
-
-      const tdRegex = /<td[^>]*>([^<]*)<\/td>/gi;
-      const tdCells = [];
-      let tdMatch;
-      while ((tdMatch = tdRegex.exec(tbodyMatch[1])) !== null) {
-        tdCells.push(tdMatch[1].trim());
-      }
-
-      const records = tdCells.slice(1);
-      const percentageStr = records.pop() || '0%';
-      const totalRatio = records.pop() || '0/0';
+      // Last two cells are Total (e.g. "36/56") and %age (e.g. "64.29%")
+      const percentageStr = tdCells.eq(tdCells.length - 1).text().trim() || '0%';
+      const totalRatio = tdCells.eq(tdCells.length - 2).text().trim() || '0/0';
 
       const [attStr, delStr] = totalRatio.split('/');
       const attended = parseInt(attStr, 10) || 0;
@@ -1153,70 +1146,101 @@ function parseRegisterData(html, userDetails) {
       const safeBunks = calculateSkippableClasses(attended, delivered, 75, 0, 0);
       const needClasses = calculateClassesToReach75(attended, delivered, 75, 0, 0);
 
+      // Skip first td ("Attendance Count") and last 2 tds ("Total", "%age")
+      const lectureTds = tdCells.slice(1, -2);
       const subjectEntries = [];
-      for (let i = 0; i < Math.min(lectures.length, records.length); i++) {
-        const val = records[i].toUpperCase();
-        const lec = lectures[i];
+      let dutyLeaveCount = 0;
+      let medicalLeaveCount = 0;
+
+      lectureTds.each((idx, td) => {
+        const tdId = $(td).attr('id') || '';
+        // Format: subject_10580_2026_06_30_5
+        const idParts = tdId.split('_');
+
+        let dateFormatted = '';
+        let periodNum = '';
+        let lectureNo = idx + 1;
+
+        if (idParts.length >= 6 && /^\d{4}$/.test(idParts[2]) && /^\d{2}$/.test(idParts[3]) && /^\d{2}$/.test(idParts[4])) {
+          const year = idParts[2];
+          const month = idParts[3];
+          const day = idParts[4];
+          periodNum = idParts[5] || '';
+          dateFormatted = `${day}-${month}-${year}`;
+        }
+
+        // Also inspect corresponding <th> header: "1<br>30-06<br>5"
+        const thHtml = thCells.eq(idx + 1).html() || '';
+        const thParts = thHtml.split(/<br\s*\/?>/i).map(p => p.replace(/<[^>]+>/g, '').trim());
+        if (thParts[0] && /^\d+$/.test(thParts[0])) {
+          lectureNo = parseInt(thParts[0], 10);
+        }
+        if (!dateFormatted && thParts[1] && /^\d{2}-\d{2}$/.test(thParts[1])) {
+          dateFormatted = `${thParts[1]}-${currentYear}`;
+        }
+        if (!periodNum && thParts[2]) {
+          periodNum = thParts[2];
+        }
+
+        if (!dateFormatted || dateFormatted.includes('undefined')) return;
+
+        const rawVal = $(td).text().replace(/\s+/g, ' ').trim();
+        const val = rawVal.toUpperCase();
+
+        // Skip unmarked / empty / dash cells instead of falsely marking Present
+        if (!val || val === '-' || val === '--' || val === 'N/A' || val === 'NA') {
+          return;
+        }
+
         let status = 'Present';
+        if (val === 'X' || val === 'A' || val === 'ABSENT') {
+          status = 'Absent';
+        } else if (val === 'ML' || val === 'MEDICAL LEAVE') {
+          status = 'Medical Leave';
+          medicalLeaveCount++;
+        } else if (val === 'DL' || val === 'DUTY LEAVE') {
+          status = 'Duty Leave';
+          dutyLeaveCount++;
+        } else {
+          // ChalkPad marks present lectures with cumulative attendance count ("1", "2", "3"...) or "P"
+          status = 'Present';
+        }
 
-        if (val === 'X') status = 'Absent';
-        else if (val === 'ML') status = 'Medical Leave';
-        else if (val === 'DL') status = 'Duty Leave';
-        else status = 'Present';
-
-        const CODE_TO_FACULTY = {
-          '24CSE0209': 'Sourabh Batra',
-          '25CAI0201': 'Hemant Kumar / Saravjeet Singh',
-          '25CSE0202': 'Gourav Kaloniya',
-          '25CSE0203': 'Himanshu Sharma',
-          '25CSE0204': 'Gourav Kaloniya'
-        };
-        const realFaculty = CODE_TO_FACULTY[courseCode] || 'Faculty Member';
-        const realRoom = courseCode === '25CSE0202' ? 'MB-104' : 'LH-402';
-
-        const dateFormatted = `${lec.date}-2026`;
+        const timeLabel = periodNum ? `Period ${periodNum}` : `Lecture ${lectureNo}`;
         const entry = {
-          id: `${courseCode}_${lec.lectureNum}_${lec.date}`,
+          id: `${courseCode || subjectName}_${tdId || lectureNo}_${idx}`,
           date: dateFormatted,
-          time: `Period ${lec.period}`,
-          period: `Period ${lec.period}`,
+          time: timeLabel,
+          period: timeLabel,
           subjectCode: courseCode,
           subjectName,
-          faculty: realFaculty,
+          faculty: 'Faculty Member',
           status,
-          lectureNo: lec.lectureNum,
-          room: realRoom
+          lectureNo,
+          room: 'Lecture Hall'
         };
 
         register.push(entry);
         subjectEntries.push(entry);
-      }
-
-      const CODE_TO_FACULTY = {
-        '24CSE0209': 'Sourabh Batra',
-        '25CAI0201': 'Hemant Kumar / Saravjeet Singh',
-        '25CSE0202': 'Gourav Kaloniya',
-        '25CSE0203': 'Himanshu Sharma',
-        '25CSE0204': 'Gourav Kaloniya'
-      };
+      });
 
       subjects.push({
-        id: courseCode,
+        id: courseCode || subjectName,
         code: courseCode,
         name: subjectName,
         component: 'Theory / Practical',
-        faculty: CODE_TO_FACULTY[courseCode] || 'Faculty Member',
+        faculty: 'Faculty Member',
         delivered,
         attended,
         absent,
-        dutyLeave: 0,
-        medicalLeave: 0,
-        percentage: Math.round(pct * 10) / 10,
+        dutyLeave: dutyLeaveCount,
+        medicalLeave: medicalLeaveCount,
+        percentage: Math.round((isNaN(pct) ? 0 : pct) * 10) / 10,
         safeBunks,
         needClasses,
         entries: subjectEntries
       });
-    }
+    });
   } catch (err) {
     console.error('[MobileAPI] Register parse error:', err.message);
   }
@@ -1233,14 +1257,26 @@ function parseRegisterData(html, userDetails) {
     const absentCount = lectures.filter(l => l.status === 'Absent').length;
     const isFullDay = absentCount === total && total > 0;
 
+    let dayOfWeek = 'Class Day';
+    try {
+      const parts = dateStr.split('-');
+      if (parts.length === 3) {
+        const d = new Date(`${parts[2]}-${parts[1]}-${parts[0]}`);
+        if (!isNaN(d.getTime())) {
+          dayOfWeek = d.toLocaleDateString('en-US', { weekday: 'long' });
+        }
+      }
+    } catch (e) {}
+
     lectures.forEach(l => {
       l.isFullDayMissed = isFullDay;
+      l.dayOfWeek = dayOfWeek;
     });
 
     if (isFullDay) {
       fullDayMissedDays.push({
         date: dateStr,
-        dayOfWeek: 'Class Day',
+        dayOfWeek,
         totalClasses: total,
         lectures: lectures.map(l => ({
           subjectCode: l.subjectCode,

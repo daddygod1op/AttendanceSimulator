@@ -448,6 +448,7 @@ app.post('/api/attendance/refresh', async (req, res) => {
       sessionStore.setAttendance(sessionId, attendanceData);
       return res.json({
         success: true,
+        liveSynced: true,
         message: 'Attendance, timetable, and marks successfully refreshed from official CUIET portal!',
         data: attendanceData,
         lastSyncTime: sessionStore.getState(sessionId).lastSyncTime
@@ -461,67 +462,33 @@ app.post('/api/attendance/refresh', async (req, res) => {
       sessionStore.setAttendance(sessionId, attendanceData);
       return res.json({
         success: true,
+        liveSynced: true,
         message: 'Attendance, timetable, and marks successfully refreshed from CUIET!',
         data: attendanceData,
         lastSyncTime: sessionStore.getState(sessionId).lastSyncTime
       });
     }
 
-    // Case 3: No live auth credentials available — return cached data if present
-    // (Cannot fetch fresh data without mobileAuth or cookies)
+    // Case 3: No live auth credentials available — return cached data if present with requiresReauth flag
     if (rawSession && rawSession.attendance && rawSession.attendance.overall?.delivered > 0) {
       const att = rawSession.attendance;
-      // Enrich missing register/timetable/performance from local files
-      if (!att.register?.length || !att.performance?.tests?.length || !att.timetable?.schedule) {
-        try {
-          const regFile = path.join(__dirname, 'attendance_register_response.html');
-          if (fs.existsSync(regFile) && (!att.register || att.register.length === 0)) {
-            const rawReg = fs.readFileSync(regFile, 'utf8');
-            const parsed = mobileApi.parseRegisterData(rawReg, rawSession?.student || {});
-            att.register = parsed.register;
-            att.fullDayMissedDays = parsed.fullDayMissedDays;
-          }
-          if (!att.performance?.tests?.length) {
-            const perf = mobileApi.parseReportCard('', rawSession?.student || {});
-            att.performance = {
-              cgpa: perf.overallCGPA || 6.80,
-              sgpaHistory: perf.exams.map((ex, i) => ({
-                semester: ex.examName || `Semester ${i + 1}`,
-                sgpa: ex.sgpa || (i === 0 ? 8.09 : i === 1 ? 6.60 : 'Ongoing'),
-                cgpa: ex.cgpa || 6.80,
-                creditsEarned: ex.grades ? ex.grades.reduce((acc, g) => acc + (parseFloat(g.credits) || 0), 0) : 18
-              })),
-              semesterGrades: perf.exams.flatMap(ex =>
-                (ex.grades || []).map(g => ({
-                  semester: ex.examName ? ex.examName.replace('Semester ', '') + ' SEM' : '1 SEM',
-                  subjectCode: g.subjectCode,
-                  subjectName: g.subjectName,
-                  credits: g.credits || 0,
-                  grade: g.grade
-                }))
-              ),
-              tests: perf.tests || []
-            };
-          }
-          if (!att.timetable || !att.timetable.schedule || att.timetable?.periods?.[0]?.time?.includes('09:00')) {
-            att.timetable = CANONICAL_EVENING_TIMETABLE;
-          }
-          sessionStore.setAttendance(sessionId, att);
-        } catch (e) {
-          console.warn('[Server] Error enriching cached session:', e.message);
-        }
+      if (!att.timetable || !att.timetable.schedule || att.timetable?.periods?.[0]?.time?.includes('09:00')) {
+        att.timetable = CANONICAL_EVENING_TIMETABLE;
       }
       return res.json({
         success: true,
-        message: 'Showing cached attendance (no active portal credentials for live refresh). Please re-login for live data.',
+        liveSynced: false,
+        requiresReauth: true,
+        message: 'Server session restarted — showing your last saved attendance. Please sign in again to fetch live updates from CUIET.',
         data: att,
-        lastSyncTime: rawSession.lastSyncTime || sessionStore.getState(sessionId).lastSyncTime
+        lastSyncTime: rawSession.lastSyncTime || att.scrapedAt || sessionStore.getState(sessionId).lastSyncTime
       });
     }
 
     // Case 4: No cached data and no auth — cannot refresh
     return res.status(401).json({
       success: false,
+      requiresReauth: true,
       error: 'No active portal session. Please sign in with your CUIET credentials to fetch attendance.'
     });
   } catch (error) {
@@ -538,15 +505,22 @@ app.post('/api/attendance/refresh', async (req, res) => {
 // Restore / Rehydrate Session from Client Cache
 app.post('/api/auth/restore-session', (req, res) => {
   const sessionId = getSessionId(req);
-  const { attendance, student } = req.body || {};
+  const { attendance, student, lastSyncTime } = req.body || {};
   if (attendance) {
-    sessionStore.setAttendance(sessionId, attendance);
+    const preservedTime = lastSyncTime || attendance.scrapedAt || null;
+    sessionStore.setAttendance(sessionId, attendance, preservedTime);
     if (student) {
       const raw = sessionStore.getRawSession(sessionId);
       raw.student = student;
     }
-    console.log(`[Server] Session rehydrated for ${student?.name || sessionId}.`);
-    return res.json({ success: true, message: 'Session rehydrated successfully.' });
+    const state = sessionStore.getState(sessionId);
+    console.log(`[Server] Session rehydrated for ${student?.name || sessionId} (canLiveRefresh=${state.canLiveRefresh}).`);
+    return res.json({
+      success: true,
+      canLiveRefresh: state.canLiveRefresh,
+      lastSyncTime: state.lastSyncTime,
+      message: 'Session rehydrated successfully.'
+    });
   }
   res.status(400).json({ success: false, error: 'No attendance data provided.' });
 });

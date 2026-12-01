@@ -149,7 +149,7 @@ class SessionStore {
     this._saveToDisk();
   }
 
-  setAttendance(arg1, arg2) {
+  setAttendance(arg1, arg2, customSyncTime = null) {
     let sessionId = 'default';
     let attendanceData = arg1;
 
@@ -184,7 +184,7 @@ class SessionStore {
         s.student.rollNo = s.mobileAuth?.username || s.student.rollNo || '';
       }
     }
-    s.lastSyncTime = new Date().toISOString();
+    s.lastSyncTime = customSyncTime || attendanceData?.scrapedAt || new Date().toISOString();
     s.authStatus = 'authenticated';
     s.lastError = null;
     this._saveToDisk();
@@ -314,7 +314,8 @@ class SessionStore {
       lastSyncTime: isAuthed ? s.lastSyncTime : null,
       lastError: s.lastError,
       isSyncing: !!s.isSyncing,
-      hasCookies: isAuthed && ((s.cookies && s.cookies.length > 0) || !!s.mobileAuth)
+      hasCookies: isAuthed && ((s.cookies && s.cookies.length > 0) || !!s.mobileAuth),
+      canLiveRefresh: isAuthed && (!!(s.mobileAuth && s.mobileAuth.userDetails) || !!s.cookieString)
     };
   }
 }

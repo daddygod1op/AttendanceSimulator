@@ -92,10 +92,13 @@ export default function App() {
   const authStatusRef = React.useRef(authStatus);
   const isSyncingRef = React.useRef(isSyncing);
   const lastSyncTimeRef = React.useRef(lastSyncTime);
+  const studentRef = React.useRef(student);
+  const handleRefreshRef = React.useRef(null);
 
   React.useEffect(() => { authStatusRef.current = authStatus; }, [authStatus]);
   React.useEffect(() => { isSyncingRef.current = isSyncing; }, [isSyncing]);
   React.useEffect(() => { lastSyncTimeRef.current = lastSyncTime; }, [lastSyncTime]);
+  React.useEffect(() => { studentRef.current = student; }, [student]);
 
   const [currentView, setCurrentView] = useState('dashboard'); // 'dashboard' | 'register' | 'marks' | 'circulars'
   const [selectedSubjectFilter, setSelectedSubjectFilter] = useState('');
@@ -115,7 +118,7 @@ export default function App() {
       // Only auto-refresh if user is authenticated and not already syncing
       if (authStatusRef.current === 'authenticated' && !isSyncingRef.current) {
         console.log('[App] Auto-refresh triggered: fetching latest data from CUIET portal...');
-        handleRefresh(true); // silent=true for background refresh
+        handleRefreshRef.current?.(true); // silent=true for background refresh
       }
     }, AUTO_REFRESH_INTERVAL_MS);
 
@@ -128,7 +131,7 @@ export default function App() {
         const STALE_THRESHOLD_MS = 2 * 60 * 1000;
         if (!lastSync || (now - new Date(lastSync).getTime()) > STALE_THRESHOLD_MS) {
           console.log('[App] Tab became visible & data is stale: auto-refreshing from portal...');
-          handleRefresh(true); // silent background refresh
+          handleRefreshRef.current?.(true); // silent background refresh
         }
       }
     };
@@ -160,14 +163,15 @@ export default function App() {
         setLastSyncTime(data.lastSyncTime);
         saveSessionToStorage(data.attendance, liveStudent, data.lastSyncTime);
 
-        // Always trigger a fresh sync from the CUIET portal in the background
-        // This ensures every page load/refresh shows the latest data
-        console.log('[App] Authenticated session found — triggering background sync for latest portal data...');
-        handleRefresh(true); // silent background refresh
+        // Always trigger a fresh sync from the CUIET portal in the background if live credentials exist
+        if (data.canLiveRefresh !== false) {
+          console.log('[App] Authenticated session found — triggering background sync for latest portal data...');
+          handleRefreshRef.current?.(true); // silent background refresh
+        }
       } else if (data.authStatus === 'authenticated') {
         // Authenticated but attendance is empty on server: sync fresh data immediately
         setAuthStatus('authenticated');
-        handleRefresh();
+        handleRefreshRef.current?.(false);
       } else {
         // If server rebooted or lost memory, but client has saved session in localStorage:
         // Do NOT log the user out! Restore session on server!
@@ -184,7 +188,7 @@ export default function App() {
             setStudent(cachedStudent);
             setLastSyncTime(parsed.lastSyncTime);
             saveSessionToStorage(parsed.attendance, cachedStudent, parsed.lastSyncTime);
-            // Rehydrate backend session then immediately sync fresh data
+            // Rehydrate backend session while preserving true lastSyncTime
             fetch('/api/auth/restore-session', {
               method: 'POST',
               headers: {
@@ -193,12 +197,14 @@ export default function App() {
               },
               body: JSON.stringify({
                 attendance: parsed.attendance,
-                student: cachedStudent
+                student: cachedStudent,
+                lastSyncTime: parsed.lastSyncTime
               })
-            }).then(() => {
-              // Always refresh from portal after restoring session
-              console.log('[App] Session restored — syncing fresh data from portal...');
-              handleRefresh(true);
+            }).then(r => r.json()).then((restoreData) => {
+              if (restoreData?.canLiveRefresh) {
+                console.log('[App] Session restored with live credentials — syncing fresh data from portal...');
+                handleRefreshRef.current?.(true);
+              }
             }).catch(() => {});
             return;
           }
@@ -277,7 +283,8 @@ export default function App() {
   };
 
   const handleRefresh = async (silent = false) => {
-    if (isSyncing) return;
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
     setIsSyncing(true);
     if (!silent) {
       setAlert({ type: 'syncing', text: 'Retrieving latest attendance, notices & marks from official Chitkara portal...' });
@@ -299,10 +306,30 @@ export default function App() {
         delete data.data.batchmates;
         setAttendance(data.data);
       }
-      const refreshedStudent = data.data?.student || student;
+      const refreshedStudent = data.data?.student || studentRef.current;
       if (refreshedStudent) {
         setStudent(refreshedStudent);
       }
+
+      // If server lost live credentials (e.g. after Render restart), don't fake a live sync!
+      if (data.liveSynced === false || data.requiresReauth) {
+        const preservedSyncTime = data.lastSyncTime || lastSyncTimeRef.current;
+        if (preservedSyncTime) {
+          setLastSyncTime(preservedSyncTime);
+          saveSessionToStorage(data.data, refreshedStudent, preservedSyncTime);
+        }
+        if (!silent) {
+          setAlert({
+            type: 'error',
+            requiresReauth: true,
+            text: data.message || 'Server session expired after restart. Please sign in again to fetch live attendance from CUIET.'
+          });
+        } else {
+          console.warn('[App] Background refresh skipped: server session requires re-authentication.');
+        }
+        return;
+      }
+
       const syncTime = data.lastSyncTime || new Date().toISOString();
       setLastSyncTime(syncTime);
       saveSessionToStorage(data.data, refreshedStudent, syncTime);
@@ -324,9 +351,11 @@ export default function App() {
         console.warn('[App] Background auto-refresh failed:', err.message);
       }
     } finally {
+      isSyncingRef.current = false;
       setIsSyncing(false);
     }
   };
+  handleRefreshRef.current = handleRefresh;
 
   const handleLogout = async () => {
     try {
@@ -380,7 +409,7 @@ export default function App() {
         authStatus={authStatus}
         lastSyncTime={lastSyncTime}
         isSyncing={isSyncing}
-        onRefresh={handleRefresh}
+        onRefresh={() => handleRefresh(false)}
         onOpenLogin={() => setIsLoginModalOpen(true)}
         onLogout={handleLogout}
         onOpenPrivacy={() => setIsPrivacyModalOpen(true)}
@@ -403,7 +432,7 @@ export default function App() {
               {alert.type === 'syncing' && <TrendingUp size={18} />}
               <span>{alert.text}</span>
             </div>
-            {alert.type === 'error' && authStatus === 'expired' && (
+            {alert.type === 'error' && (authStatus === 'expired' || alert.requiresReauth) && (
               <button
                 className="btn btn-primary"
                 style={{ padding: '0.35rem 0.8rem', fontSize: '0.8rem' }}

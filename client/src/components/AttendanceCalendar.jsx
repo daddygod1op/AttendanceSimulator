@@ -12,6 +12,19 @@ import {
   Filter
 } from 'lucide-react';
 
+function normalizeDateKey(rawDate) {
+  if (!rawDate || typeof rawDate !== 'string') return null;
+  const cleaned = rawDate.trim().replace(/\//g, '-');
+  const parts = cleaned.split('-');
+  if (parts.length !== 3) return null;
+  // YYYY-MM-DD
+  if (parts[0].length === 4) {
+    return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+  }
+  // DD-MM-YYYY
+  return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+}
+
 export default function AttendanceCalendar({
   register = [],
   subjects = [],
@@ -20,14 +33,36 @@ export default function AttendanceCalendar({
   onSelectSubject,
   onToggleMissedOnly
 }) {
-  // Available months from data: June 2026 to October 2026
-  // Default to October 2026 (current semester month)
-  const [currentYear, setCurrentYear] = useState(2026);
-  const [currentMonth, setCurrentMonth] = useState(9); // 0-indexed: 9 = October
+  // Determine initial year/month from latest register record, falling back to current real-world date
+  const latestRecordMonth = useMemo(() => {
+    let latestKey = '';
+    (register || []).forEach(r => {
+      const k = normalizeDateKey(r?.date);
+      if (k && k > latestKey) latestKey = k;
+    });
+    if (latestKey) {
+      const [y, m] = latestKey.split('-').map(Number);
+      if (y && m >= 1 && m <= 12) return { year: y, month: m - 1 };
+    }
+    const now = new Date();
+    return { year: now.getFullYear(), month: now.getMonth() };
+  }, [register]);
+
+  const [currentYear, setCurrentYear] = useState(latestRecordMonth.year);
+  const [currentMonth, setCurrentMonth] = useState(latestRecordMonth.month);
+  const [hasUserNavigated, setHasUserNavigated] = useState(false);
   const [selectedDayEvents, setSelectedDayEvents] = useState(null);
   const [activeSubject, setActiveSubject] = useState(selectedSubject || '');
   // Modes: 'ALL' | 'FULL_DAY_100' | 'ANY_ABSENT'
   const [missedFilterMode, setMissedFilterMode] = useState(filterMissedOnly ? 'FULL_DAY_100' : 'ALL');
+
+  // Auto-sync calendar month to latest record month when register updates (unless user manually navigated)
+  useEffect(() => {
+    if (!hasUserNavigated) {
+      setCurrentYear(latestRecordMonth.year);
+      setCurrentMonth(latestRecordMonth.month);
+    }
+  }, [latestRecordMonth, hasUserNavigated]);
 
   useEffect(() => {
     setActiveSubject(selectedSubject || '');
@@ -67,14 +102,8 @@ export default function AttendanceCalendar({
   const recordsByDate = useMemo(() => {
     const grouped = {};
     subjectFilteredRecords.forEach(r => {
-      if (!r.date) return;
-      // Date format is "DD-MM-YYYY"
-      const parts = r.date.split('-');
-      if (parts.length === 3) {
-        const day = parts[0].padStart(2, '0');
-        const month = parts[1].padStart(2, '0');
-        const year = parts[2];
-        const key = `${year}-${month}-${day}`;
+      const key = normalizeDateKey(r?.date);
+      if (key) {
         if (!grouped[key]) grouped[key] = [];
         grouped[key].push(r);
       }
@@ -170,6 +199,7 @@ export default function AttendanceCalendar({
   }, [currentYear, currentMonth, recordsByDate]);
 
   const handlePrevMonth = () => {
+    setHasUserNavigated(true);
     if (currentMonth === 0) {
       setCurrentMonth(11);
       setCurrentYear(currentYear - 1);
@@ -180,6 +210,7 @@ export default function AttendanceCalendar({
   };
 
   const handleNextMonth = () => {
+    setHasUserNavigated(true);
     if (currentMonth === 11) {
       setCurrentMonth(0);
       setCurrentYear(currentYear + 1);

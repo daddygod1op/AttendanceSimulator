@@ -508,14 +508,18 @@ function parseAttendanceRegister(regHtml, subjects) {
         return; // skip non-lecture summary cells
       }
 
-      const rawVal = $(td).text().trim();
-      let status = 'Present';
+      const rawVal = $(td).text().replace(/\s+/g, ' ').trim();
+      const val = rawVal.toUpperCase();
+      if (!val || val === '-' || val === '--' || val === 'N/A' || val === 'NA') {
+        return; // skip unmarked cells
+      }
 
-      if (rawVal.toUpperCase() === 'X') {
+      let status = 'Present';
+      if (val === 'X' || val === 'A' || val === 'ABSENT') {
         status = 'Absent';
-      } else if (rawVal.toUpperCase() === 'ML') {
+      } else if (val === 'ML' || val === 'MEDICAL LEAVE') {
         status = 'Medical Leave';
-      } else if (rawVal.toUpperCase() === 'DL') {
+      } else if (val === 'DL' || val === 'DUTY LEAVE') {
         status = 'Duty Leave';
       } else {
         status = 'Present';
