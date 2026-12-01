@@ -173,10 +173,36 @@ async function verifyOtp({ authUserId, otpText, deviceUUID, username }) {
   throw new Error(json.error || json.validation || 'Invalid or expired OTP. Please check the 4-digit code and re-enter.');
 }
 
+function captureCookies(res, cookieJar) {
+  if (!res || !res.headers || !cookieJar) return;
+  try {
+    let rawList = [];
+    if (typeof res.headers.getSetCookie === 'function') {
+      rawList = res.headers.getSetCookie();
+    } else if (res.headers.get('set-cookie')) {
+      rawList = res.headers.get('set-cookie').split(/,(?=\s*[^;,\s]+=[^;,]+)/);
+    }
+    rawList.forEach(c => {
+      const pair = String(c).split(';')[0].trim();
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx > 0) {
+        const name = pair.slice(0, eqIdx).trim();
+        const val = pair.slice(eqIdx + 1).trim();
+        if (name) cookieJar.set(name, val);
+      }
+    });
+  } catch (e) {}
+}
+
+function formatCookieHeader(cookieJar) {
+  if (!cookieJar || cookieJar.size === 0) return '';
+  return Array.from(cookieJar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
 /**
  * Fetches security token needed for authenticated mobile requests
  */
-async function fetchSecurityToken({ userDetails, deviceUUID }) {
+async function fetchSecurityToken({ userDetails, deviceUUID, cookieJar }) {
   try {
     const url = `${BASE_URL}/mobilev2/savetoken`;
     const body = new URLSearchParams({
@@ -195,6 +221,7 @@ async function fetchSecurityToken({ userDetails, deviceUUID }) {
       },
       body: body.toString()
     });
+    captureCookies(res, cookieJar);
 
     if (res.ok) {
       const text = await res.text();
@@ -632,7 +659,7 @@ async function fetchTimetable({ userDetails, deviceUUID, securityToken, subjects
 /**
  * Fetches Attendance Register HTML via official warmup + getAttendanceRegister
  */
-async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken, profileDetails = null }) {
+async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken, profileDetails = null, cookieJar = new Map() }) {
   console.log('[MobileAPI] Fetching detailed attendance register matrix...');
   const studentId = profileDetails?.studentId || profileDetails?.stuId || userDetails.studentId || userDetails.userId;
   const sessionId = userDetails.sessionId || profileDetails?.sessionId || '20';
@@ -640,35 +667,30 @@ async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken,
   const apiKey = userDetails.apiKey || '';
 
   try {
-    // 1. Warmup request to mobilev2/showAttendance (establishes mobile attendance session state & cookies)
+    // 1. Warmup request to mobilev2/showAttendance (establishes mobile attendance session state & web cookies)
     const warmupUrl = `${BASE_URL}/mobilev2/showAttendance`;
-    const warmupBody = `prevNext=0&userId=${userDetails.userId}&sessionId=${sessionId}&apiKey=${apiKey}&roleId=${roleId}&month=&securityToken=${encodeURIComponent(securityToken || '')}&deviceIdUUID=${encodeURIComponent(deviceUUID || '')}`;
+    const warmupBody = `studentId=${studentId}&prevNext=0&userId=${userDetails.userId}&sessionId=${sessionId}&apiKey=${apiKey}&roleId=${roleId}&month=&securityToken=${encodeURIComponent(securityToken || '')}&deviceIdUUID=${encodeURIComponent(deviceUUID || '')}`;
 
-    let cookieHeader = '';
     try {
+      const warmupHeaders = {
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept-Encoding': 'gzip'
+      };
+      const existingCookies = formatCookieHeader(cookieJar);
+      if (existingCookies) warmupHeaders['Cookie'] = existingCookies;
+
       const warmupRes = await fetch(warmupUrl, {
         method: 'POST',
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Accept-Encoding': 'gzip'
-        },
+        headers: warmupHeaders,
         body: warmupBody
       });
-      // Extract any Set-Cookie headers to forward to getAttendanceRegister
-      if (warmupRes.headers && typeof warmupRes.headers.getSetCookie === 'function') {
-        const setCookies = warmupRes.headers.getSetCookie();
-        if (setCookies && setCookies.length > 0) {
-          cookieHeader = setCookies.map(c => c.split(';')[0]).join('; ');
-        }
-      } else if (warmupRes.headers && warmupRes.headers.get('set-cookie')) {
-        cookieHeader = warmupRes.headers.get('set-cookie').split(',').map(c => c.split(';')[0].trim()).join('; ');
-      }
+      captureCookies(warmupRes, cookieJar);
     } catch (e) {
       console.warn('[MobileAPI] showAttendance warmup notice:', e.message);
     }
 
-    // 2. Fetch getAttendanceRegister HTML
+    // 2. Fetch getAttendanceRegister HTML with accumulated cookies (PHPSESSID, schoolpad_loggedIn, ci_session)
     const regUrl = `${BASE_URL}/chalkpadpro/studentDetails/getAttendanceRegister`;
     const regBody = `studentId=${studentId}&sessionId=${sessionId}&userId=${userDetails.userId}&apiKey=${apiKey}&roleId=${roleId}&securityToken=${encodeURIComponent(securityToken || '')}&deviceIdUUID=${encodeURIComponent(deviceUUID || '')}`;
 
@@ -678,6 +700,7 @@ async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken,
       'Accept-Encoding': 'gzip',
       'X-Requested-With': 'XMLHttpRequest'
     };
+    const cookieHeader = formatCookieHeader(cookieJar);
     if (cookieHeader) {
       regHeaders['Cookie'] = cookieHeader;
     }
@@ -690,8 +713,8 @@ async function fetchAttendanceRegister({ userDetails, deviceUUID, securityToken,
 
     if (regRes.ok) {
       const html = await regRes.text();
-      console.log(`[MobileAPI] Received attendance register HTML (${html.length} bytes) for studentId=${studentId}.`);
-      if (html.includes('<tr') && (html.includes('subject_') || html.includes('<thead>'))) {
+      console.log(`[MobileAPI] Received attendance register HTML (${html.length} bytes) for studentId=${studentId} (cookies=${cookieJar.size}).`);
+      if (html.length > 500 && html.includes('<table') && !html.includes('Logging out')) {
         return parseRegisterData(html, userDetails);
       }
       console.warn('[MobileAPI] getAttendanceRegister did not return valid register table HTML.');
@@ -818,20 +841,25 @@ async function fetchCirculars({ userDetails, deviceUUID, securityToken }) {
   return [];
 }
 
-async function fetchUserDetails({ userDetails, deviceUUID, securityToken }) {
+async function fetchUserDetails({ userDetails, deviceUUID, securityToken, cookieJar }) {
   try {
     const url = `${BASE_URL}/mobilev2/getUserDetails`;
     const body = `userId=${userDetails.userId}&sessionId=${userDetails.sessionId || '20'}&apiKey=${userDetails.apiKey || ''}&roleId=${userDetails.roleId || '4'}&securityToken=${encodeURIComponent(securityToken || '')}&deviceIdUUID=${encodeURIComponent(deviceUUID || '')}`;
 
+    const headers = {
+      'User-Agent': USER_AGENT,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'Accept-Encoding': 'gzip'
+    };
+    const existingCookies = formatCookieHeader(cookieJar);
+    if (existingCookies) headers['Cookie'] = existingCookies;
+
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept-Encoding': 'gzip'
-      },
+      headers,
       body
     });
+    captureCookies(res, cookieJar);
 
     if (res.ok) {
       const json = await res.json();
@@ -853,21 +881,22 @@ async function fetchUserDetails({ userDetails, deviceUUID, securityToken }) {
 async function fetchFullAttendanceData({ userDetails, deviceUUID, username }) {
   console.log(`[MobileAPI] Fetching full academic and attendance records for student: ${userDetails.name || username}...`);
 
-  const securityToken = await fetchSecurityToken({ userDetails, deviceUUID });
+  const cookieJar = new Map();
+  const securityToken = await fetchSecurityToken({ userDetails, deviceUUID, cookieJar });
 
   // Fetch profileDetails first if studentId is missing so fetchAttendanceRegister gets the exact studentId
   let profileDetails = null;
   if (!userDetails.studentId) {
-    profileDetails = await fetchUserDetails({ userDetails, deviceUUID, securityToken }).catch(() => null);
+    profileDetails = await fetchUserDetails({ userDetails, deviceUUID, securityToken, cookieJar }).catch(() => null);
   }
 
   // Parallel fetch: Subjectwise Attendance, Report Card, Register Matrix, Circulars, (and Profile if not yet fetched)
   const [subjectwiseRes, reportCardRes, registerRes, circularsRes, profileRes] = await Promise.allSettled([
     fetchSubjectwiseAttendance({ userDetails, deviceUUID, securityToken }),
     fetchReportCard({ userDetails, deviceUUID, securityToken }),
-    fetchAttendanceRegister({ userDetails, deviceUUID, securityToken, profileDetails }),
+    fetchAttendanceRegister({ userDetails, deviceUUID, securityToken, profileDetails, cookieJar }),
     fetchCirculars({ userDetails, deviceUUID, securityToken }),
-    profileDetails ? Promise.resolve(profileDetails) : fetchUserDetails({ userDetails, deviceUUID, securityToken })
+    profileDetails ? Promise.resolve(profileDetails) : fetchUserDetails({ userDetails, deviceUUID, securityToken, cookieJar })
   ]);
 
   const subjectwiseList = (subjectwiseRes.status === 'fulfilled' && Array.isArray(subjectwiseRes.value)) ? subjectwiseRes.value : [];
